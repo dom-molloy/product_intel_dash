@@ -1,27 +1,49 @@
 import streamlit as st
-from snowflake.snowpark.context import get_active_session
 import pandas as pd
+import snowflake.connector
 
-# Connect to Snowflake and load data
-session = get_active_session()
-df = session.table('reviews_with_sentiment').to_pandas()
+# -----------------------------------------------------------
+# CONNECT TO SNOWFLAKE (using Streamlit secrets)
+# -----------------------------------------------------------
 
-# App title
+@st.cache_resource
+def get_connection():
+    return snowflake.connector.connect(
+        user=st.secrets["snowflake"]["user"],
+        password=st.secrets["snowflake"]["password"],
+        account=st.secrets["snowflake"]["account"],
+        warehouse=st.secrets["snowflake"]["warehouse"],
+        database=st.secrets["snowflake"]["database"],
+        schema=st.secrets["snowflake"]["schema"],
+    )
+
+@st.cache_data
+def load_data():
+    conn = get_connection()
+    query = "SELECT * FROM reviews_with_sentiment"
+    df = pd.read_sql(query, conn)
+    return df
+
+df = load_data()
+
+# -----------------------------------------------------------
+# UI START – TITLE
+# -----------------------------------------------------------
+
 st.title("Product Intelligence Dashboard")
 
-# -------------------------------------------------------------------
+# -----------------------------------------------------------
 # CARD-STYLE PRODUCT SELECTOR
-# -------------------------------------------------------------------
+# -----------------------------------------------------------
 
 products = sorted(df["PRODUCT"].unique())
 
-# Initialize selection in session_state (default: all products)
 if "selected_products" not in st.session_state:
     st.session_state["selected_products"] = products.copy()
 
 selected_products = st.session_state["selected_products"]
 
-# Simple CSS to make buttons look like cards
+# CSS for card-style buttons
 st.markdown(
     """
     <style>
@@ -64,38 +86,34 @@ with col_actions2:
         st.session_state["selected_products"] = []
         selected_products = st.session_state["selected_products"]
 
-# Show products as cards in a grid
 num_cols = 3
 cols = st.columns(num_cols)
 
 for idx, product in enumerate(products):
     col = cols[idx % num_cols]
     is_selected = product in selected_products
-
-    # Choose CSS class based on selection
     css_class = "product-card-selected" if is_selected else "product-card"
     label = f"✅ {product}" if is_selected else product
 
     with col:
-        # Wrap the button in a div so CSS can target it
         container = st.container()
         container.markdown(f"<div class='{css_class}'>", unsafe_allow_html=True)
         if container.button(label, key=f"product_{product}"):
-            # Toggle selection
             if is_selected:
                 st.session_state["selected_products"] = [
                     p for p in selected_products if p != product
                 ]
             else:
                 st.session_state["selected_products"] = selected_products + [product]
-            # Force local variable to sync with session_state
             selected_products = st.session_state["selected_products"]
         container.markdown("</div>", unsafe_allow_html=True)
 
-# Apply product filter to entire dataset
-filtered_df = df[df["PRODUCT"].isin(selected_products)] if selected_products else df.iloc[0:0]
+# Filter data
+filtered_df = (
+    df[df["PRODUCT"].isin(selected_products)] if selected_products else df.iloc[0:0]
+)
 
-# Display current filter
+# Show current filter
 if len(selected_products) == 0:
     st.warning("⚠️ No products selected — results will be empty.")
 elif len(selected_products) == 1:
@@ -104,9 +122,9 @@ else:
     formatted = ", ".join([f"**{p}**" for p in selected_products])
     st.markdown(f"### 🔍 Filtering on products: {formatted}")
 
-# -------------------------------------------------------------------
-# PRODUCT INTELLIGENCE SECTION
-# -------------------------------------------------------------------
+# -----------------------------------------------------------
+# PRODUCT INTELLIGENCE
+# -----------------------------------------------------------
 
 st.header("Product Intelligence")
 
@@ -114,19 +132,17 @@ if len(selected_products) == 1:
     st.markdown(f"**Product Selected:** `{selected_products[0]}`")
 elif len(selected_products) > 1:
     st.markdown(
-        "**Products Selected:** "
-        + ", ".join([f"`{p}`" for p in selected_products])
+        "**Products Selected:** " +
+        ", ".join([f"`{p}`" for p in selected_products])
     )
 else:
     st.markdown("**No products selected**")
 
-
-# ---- DATA PREVIEW ----
+# Data preview
 st.subheader("Data Preview (Filtered)")
 st.dataframe(filtered_df.head())
 
-
-# ---- AVERAGE SENTIMENT BY REGION ----
+# Average Sentiment by Region
 st.subheader("Average Sentiment by Region")
 
 if not filtered_df.empty:
@@ -137,7 +153,6 @@ if not filtered_df.empty:
         .sort_values()
         .reset_index()
     )
-
     region_sentiment.columns = ["REGION", "AVERAGE_SENTIMENT"]
 
     st.bar_chart(
@@ -148,8 +163,7 @@ if not filtered_df.empty:
 else:
     st.info("No data to display for sentiment by region (no products selected).")
 
-
-# ---- DELIVERY ISSUES ----
+# Delivery issues
 st.subheader("Delivery Issues by Region and Product")
 
 if not filtered_df.empty:
@@ -163,30 +177,35 @@ if not filtered_df.empty:
 else:
     st.info("No delivery issues to display (no products selected).")
 
+# -----------------------------------------------------------
+# CHATBOT USING CORTEX VIA SQL (optional, requires Cortex)
+# -----------------------------------------------------------
 
-# ---- CHATBOT (Cortex SQL Version) ----
 st.subheader("Ask Questions About Your Filtered Data")
 
 user_question = st.text_input("Enter your question here:")
 
-if user_question:
-    # Convert filtered data to string context
+if user_question and not filtered_df.empty:
     df_string = filtered_df.to_string(index=False).replace("'", "''")
-
     prompt = (
         "Answer this question using the filtered dataset "
         "(only selected products): "
         f"{user_question} <context>{df_string}</context>"
     )
-
     safe_prompt = prompt.replace("'", "''")
 
-    result_df = session.sql(f"""
-        SELECT snowflake.cortex.complete(
-            'claude-3-5-sonnet',
-            '{safe_prompt}'
-        ) AS RESPONSE
-    """).to_pandas()
-
-    answer = result_df["RESPONSE"][0]
-    st.write(answer)
+    conn = get_connection()
+    cur = conn.cursor()
+    try:
+        cur.execute(f"""
+            SELECT snowflake.cortex.complete(
+                'claude-3-5-sonnet',
+                '{safe_prompt}'
+            )
+        """)
+        answer = cur.fetchone()[0]
+        st.write(answer)
+    finally:
+        cur.close()
+elif user_question:
+    st.info("Please select at least one product so I have data to answer from.")
